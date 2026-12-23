@@ -1,10 +1,24 @@
 import Foundation
 import Combine
 
-/// Self-signed TLS trust delegate scoped strictly to the user's configured TV host.
-/// Required because LG webOS wss://:3001 uses a self-signed certificate.
-final class LGTrustDelegate: NSObject, URLSessionDelegate {
-    var allowedHost: String = ""
+/// Self-signed TLS trust delegate scoped strictly to the user's configured TV host
+/// (and private local-network hosts returned by the TV's pointer input socket).
+final class LGTrustDelegate: NSObject, URLSessionWebSocketDelegate {
+    var allowedHosts: Set<String> = []
+    var onSocketOpen: ((URLSessionWebSocketTask) -> Void)?
+    var onSocketClose: ((URLSessionWebSocketTask, String?) -> Void)?
+
+    private func isPrivateLocalHost(_ host: String) -> Bool {
+        if host.hasSuffix(".local") { return true }
+        if host.hasPrefix("192.168.") || host.hasPrefix("10.") { return true }
+        if host.hasPrefix("172.") {
+            let parts = host.split(separator: ".")
+            if parts.count >= 2, let second = Int(parts[1]), (16...31).contains(second) {
+                return true
+            }
+        }
+        return false
+    }
 
     func urlSession(
         _ session: URLSession,
@@ -14,12 +28,29 @@ final class LGTrustDelegate: NSObject, URLSessionDelegate {
         let host = challenge.protectionSpace.host
         if challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
            let trust = challenge.protectionSpace.serverTrust,
-           !allowedHost.isEmpty,
-           host == allowedHost {
+           (allowedHosts.contains(host) || isPrivateLocalHost(host)) {
             completionHandler(.useCredential, URLCredential(trust: trust))
         } else {
             completionHandler(.performDefaultHandling, nil)
         }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        webSocketTask: URLSessionWebSocketTask,
+        didOpenWithProtocol protocol: String?
+    ) {
+        onSocketOpen?(webSocketTask)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        webSocketTask: URLSessionWebSocketTask,
+        didCloseWith closeCode: URLSessionWebSocketTask.CloseCode,
+        reason: Data?
+    ) {
+        let reasonText = reason.flatMap { String(data: $0, encoding: .utf8) }
+        onSocketClose?(webSocketTask, reasonText ?? "closed (\(closeCode.rawValue))")
     }
 }
 
@@ -40,17 +71,44 @@ final class LGWebOSClient: ObservableObject {
     @Published var apps: [LGLaunchPoint] = []
     @Published var inputs: [LGExternalInput] = []
     @Published var pointerReady: Bool = false
+    @Published var pointerStatus: String = "Disconnected"
 
     private let trustDelegate = LGTrustDelegate()
     private lazy var session: URLSession = {
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 10
         config.timeoutIntervalForResource = 30
+        trustDelegate.onSocketOpen = { [weak self] task in
+            Task { @MainActor in
+                guard let self else { return }
+                if self.inputSocket === task {
+                    self.pointerReady = true
+                    self.pointerConnecting = false
+                    self.pointerStatus = "Connected"
+                    self.flushPendingPointerPayloads()
+                }
+            }
+        }
+        trustDelegate.onSocketClose = { [weak self] task, reason in
+            Task { @MainActor in
+                guard let self else { return }
+                if self.inputSocket === task {
+                    self.pointerReady = false
+                    self.pointerConnecting = false
+                    self.pointerStatus = "Closed: \(reason ?? "unknown")"
+                }
+            }
+        }
         return URLSession(configuration: config, delegate: trustDelegate, delegateQueue: nil)
     }()
 
     private var mainSocket: URLSessionWebSocketTask?
     private var inputSocket: URLSessionWebSocketTask?
+    private var pointerConnecting = false
+    private var pointerRequestID: String = ""
+    private var pendingPointerPayloads: [String] = []
+    private var activeScheme: String = "wss"
+    private var activePort: Int = 3001
     private var requestCounter = 0
     private var pendingCallbacks: [String: ([String: Any]) -> Void] = [:]
     private var fallbackAttempted = false
@@ -93,7 +151,7 @@ final class LGWebOSClient: ObservableObject {
         tvIP = trimmedIP
         disconnect()
         fallbackAttempted = false
-        trustDelegate.allowedHost = trimmedIP
+        trustDelegate.allowedHosts = [trimmedIP]
 
         let schemeAndPort: (String, Int)
         switch portMode {
@@ -111,6 +169,9 @@ final class LGWebOSClient: ObservableObject {
         mainSocket = nil
         inputSocket = nil
         pointerReady = false
+        pointerConnecting = false
+        pointerStatus = "Disconnected"
+        pendingPointerPayloads.removeAll()
         pendingCallbacks.removeAll()
         state = .disconnected
     }
@@ -120,6 +181,8 @@ final class LGWebOSClient: ObservableObject {
             state = .error("Invalid TV IP")
             return
         }
+        activeScheme = scheme
+        activePort = port
         state = .connecting
         let task = session.webSocketTask(with: url)
         mainSocket = task
@@ -149,6 +212,7 @@ final class LGWebOSClient: ObservableObject {
                         self.openMainSocket(scheme: "ws", port: 3000)
                     } else {
                         self.pointerReady = false
+                        self.pointerStatus = "Disconnected"
                         self.state = .error(error.localizedDescription)
                     }
                 }
@@ -176,6 +240,7 @@ final class LGWebOSClient: ObservableObject {
                     "CONTROL_INPUT_MEDIA_RECORDING",
                     "CONTROL_INPUT_MEDIA_PLAYBACK",
                     "CONTROL_INPUT_TV",
+                    "CONTROL_MOUSE_AND_KEYBOARD",
                     "CONTROL_POWER",
                     "CONTROL_INPUT_TEXT",
                     "READ_APP_STATUS",
@@ -234,6 +299,10 @@ final class LGWebOSClient: ObservableObject {
             let errText = json["error"] as? String ?? "TV rejected request"
             if id == "register_0" {
                 state = .error(errText)
+            } else if id == pointerRequestID {
+                pointerConnecting = false
+                pointerReady = false
+                pointerStatus = "Error: \(errText)"
             }
             pendingCallbacks.removeValue(forKey: id)
         default:
@@ -243,31 +312,83 @@ final class LGWebOSClient: ObservableObject {
 
     // MARK: - Pointer Input Socket (Buttons & Trackpad)
 
-    private func openPointerInputSocket() {
-        sendRequest(uri: "ssap://com.webos.service.networkinput/getPointerInputSocket") { [weak self] payload in
-            guard let self,
-                  let path = payload["socketPath"] as? String,
-                  let url = URL(string: path) else { return }
+    func openPointerInputSocket() {
+        guard state == .connected, !pointerConnecting else { return }
+        pointerConnecting = true
+        pointerReady = false
+        pointerStatus = "Requesting socket..."
 
+        let rid = sendRequest(uri: "ssap://com.webos.service.networkinput/getPointerInputSocket") { [weak self] payload in
+            guard let self else { return }
+            guard let rawPath = payload["socketPath"] as? String,
+                  var components = URLComponents(string: rawPath) else {
+                self.pointerConnecting = false
+                self.pointerStatus = "No socketPath in TV response"
+                return
+            }
+
+            if let origHost = components.host {
+                self.trustDelegate.allowedHosts.insert(origHost)
+            }
+            components.host = self.tvIP
+            if components.scheme == nil || components.scheme?.isEmpty == true {
+                components.scheme = self.activeScheme
+            }
+            if components.port == nil {
+                components.port = self.activePort
+            }
+
+            guard let url = components.url else {
+                self.pointerConnecting = false
+                self.pointerStatus = "Invalid socketPath URL"
+                return
+            }
+
+            self.pointerStatus = "Opening \(url.scheme ?? "wss")..."
             self.inputSocket?.cancel(with: .goingAway, reason: nil)
-            let task = self.session.webSocketTask(with: url)
+            var request = URLRequest(url: url)
+            request.setValue("http://\(self.tvIP)", forHTTPHeaderField: "Origin")
+            let task = self.session.webSocketTask(with: request)
             self.inputSocket = task
             task.resume()
-            self.pointerReady = true
             self.listenInputSocket(task: task)
         }
+        pointerRequestID = rid
     }
 
     private func listenInputSocket(task: URLSessionWebSocketTask) {
         task.receive { [weak self] result in
             guard let self else { return }
             Task { @MainActor in
+                guard self.inputSocket === task else { return }
                 switch result {
                 case .success:
+                    if !self.pointerReady {
+                        self.pointerReady = true
+                        self.pointerConnecting = false
+                        self.pointerStatus = "Connected"
+                        self.flushPendingPointerPayloads()
+                    }
                     self.listenInputSocket(task: task)
-                case .failure:
-                    if self.inputSocket === task {
-                        self.pointerReady = false
+                case .failure(let error):
+                    self.pointerReady = false
+                    self.pointerConnecting = false
+                    self.pointerStatus = "Error: \(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    private func flushPendingPointerPayloads() {
+        guard let inputSocket, pointerReady else { return }
+        let queued = pendingPointerPayloads
+        pendingPointerPayloads.removeAll()
+        for item in queued {
+            inputSocket.send(.string(item)) { [weak self] error in
+                if let error {
+                    Task { @MainActor in
+                        self?.pointerReady = false
+                        self?.pointerStatus = "Send error: \(error.localizedDescription)"
                     }
                 }
             }
@@ -275,19 +396,30 @@ final class LGWebOSClient: ObservableObject {
     }
 
     private func sendPointerPayload(_ raw: String) {
+        guard state == .connected else { return }
         guard let inputSocket, pointerReady else {
-            if state == .connected { openPointerInputSocket() }
+            if pendingPointerPayloads.count >= 5 {
+                pendingPointerPayloads.removeFirst()
+            }
+            pendingPointerPayloads.append(raw)
+            if !pointerConnecting {
+                openPointerInputSocket()
+            }
             return
         }
-        inputSocket.send(.string(raw)) { _ in }
+        inputSocket.send(.string(raw)) { [weak self] error in
+            if let error {
+                Task { @MainActor in
+                    self?.pointerReady = false
+                    self?.pointerStatus = "Send error: \(error.localizedDescription)"
+                }
+            }
+        }
     }
 
     // MARK: - Public Remote Commands
 
     func press(_ button: LGButton) {
-        if !pointerReady, state == .connected {
-            openPointerInputSocket()
-        }
         sendPointerPayload("type:button\nname:\(button.rawValue)\n\n")
     }
 
@@ -414,11 +546,12 @@ final class LGWebOSClient: ObservableObject {
 
     // MARK: - Low-level SSAP Helpers
 
+    @discardableResult
     private func sendRequest(
         uri: String,
         payload: [String: Any] = [:],
         completion: (([String: Any]) -> Void)? = nil
-    ) {
+    ) -> String {
         requestCounter += 1
         let id = "req_\(requestCounter)"
         if let completion {
@@ -431,6 +564,7 @@ final class LGWebOSClient: ObservableObject {
             "payload": payload
         ]
         sendJSON(message)
+        return id
     }
 
     private func sendJSON(_ object: [String: Any]) {
