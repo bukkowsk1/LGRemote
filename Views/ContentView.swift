@@ -6,6 +6,7 @@ struct ContentView: View {
     @State private var useTrackpad: Bool = false
     @State private var showMoreSheet: Bool = false
     @State private var showKeyboardSheet: Bool = false
+    @State private var isPlaying: Bool = true
     @State private var alertMessage: String?
 
     var body: some View {
@@ -214,20 +215,28 @@ struct ContentView: View {
                     }
 
                     // Media Playback Row
-                    HStack(spacing: 10) {
-                        RemoteCircleButton(icon: "backward.fill", size: 46) {
+                    HStack(spacing: 14) {
+                        RemoteCircleButton(icon: "backward.fill", size: 48) {
                             client.mediaRewind()
                         }
-                        RemoteCircleButton(icon: "play.fill", tint: RemoteTheme.accent, size: 46) {
-                            client.mediaPlay()
+                        RemoteCircleButton(
+                            icon: "playpause.fill",
+                            tint: .white,
+                            background: RemoteTheme.accent,
+                            size: 56
+                        ) {
+                            if isPlaying {
+                                client.mediaPause()
+                            } else {
+                                client.mediaPlay()
+                            }
+                            isPlaying.toggle()
                         }
-                        RemoteCircleButton(icon: "pause.fill", size: 46) {
-                            client.mediaPause()
-                        }
-                        RemoteCircleButton(icon: "stop.fill", size: 46) {
+                        RemoteCircleButton(icon: "stop.fill", size: 48) {
                             client.mediaStop()
+                            isPlaying = false
                         }
-                        RemoteCircleButton(icon: "forward.fill", size: 46) {
+                        RemoteCircleButton(icon: "forward.fill", size: 48) {
                             client.mediaFastForward()
                         }
                     }
