@@ -9,20 +9,34 @@ struct TrackpadView: View {
 
     var body: some View {
         ZStack {
-            RoundedRectangle(cornerRadius: 28, style: .continuous)
-                .fill(Color(white: 0.12))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 28, style: .continuous)
-                        .stroke(Color.white.opacity(0.1), lineWidth: 1)
+            RoundedRectangle(cornerRadius: 30, style: .continuous)
+                .fill(
+                    LinearGradient(
+                        colors: [Color(red: 0.12, green: 0.125, blue: 0.15), Color(red: 0.075, green: 0.078, blue: 0.095)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
                 )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 30, style: .continuous)
+                        .stroke(
+                            LinearGradient(
+                                colors: [RemoteTheme.strokeLight, RemoteTheme.strokeDark],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            ),
+                            lineWidth: 1.2
+                        )
+                )
+                .shadow(color: .black.opacity(0.5), radius: 12, x: 0, y: 6)
 
-            VStack(spacing: 8) {
+            VStack(spacing: 10) {
                 Image(systemName: "hand.point.up.left.fill")
                     .font(.system(size: 28))
-                    .foregroundColor(.white.opacity(0.28))
+                    .foregroundColor(RemoteTheme.accent.opacity(0.7))
                 Text("Drag to move cursor • Tap to click")
-                    .font(.caption)
-                    .foregroundColor(.white.opacity(0.45))
+                    .font(.caption.weight(.medium))
+                    .foregroundColor(.white.opacity(0.5))
 
                 HStack(spacing: 12) {
                     Button {
@@ -31,9 +45,9 @@ struct TrackpadView: View {
                     } label: {
                         Label("Scroll Up", systemImage: "arrow.up")
                             .font(.caption2.weight(.semibold))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(Color(white: 0.2))
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 7)
+                            .background(Color.white.opacity(0.08))
                             .clipShape(Capsule())
                     }
                     Button {
@@ -42,18 +56,18 @@ struct TrackpadView: View {
                     } label: {
                         Label("Scroll Down", systemImage: "arrow.down")
                             .font(.caption2.weight(.semibold))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(Color(white: 0.2))
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 7)
+                            .background(Color.white.opacity(0.08))
                             .clipShape(Capsule())
                     }
                 }
-                .foregroundColor(.white.opacity(0.85))
-                .padding(.top, 8)
+                .foregroundColor(.white.opacity(0.88))
+                .padding(.top, 4)
             }
         }
-        .frame(height: 230)
-        .contentShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
+        .frame(height: 242)
+        .contentShape(RoundedRectangle(cornerRadius: 30, style: .continuous))
         .gesture(
             DragGesture(minimumDistance: 2)
                 .onChanged { value in
