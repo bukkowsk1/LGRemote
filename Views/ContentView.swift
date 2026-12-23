@@ -233,6 +233,7 @@ struct ContentView: View {
                 Image(systemName: topIcon)
                     .font(.title3.weight(.bold))
                     .frame(width: 82, height: 48)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
 
@@ -248,6 +249,7 @@ struct ContentView: View {
                 Image(systemName: bottomIcon)
                     .font(.title3.weight(.bold))
                     .frame(width: 82, height: 48)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
         }
